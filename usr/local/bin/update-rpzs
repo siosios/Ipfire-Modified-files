@@ -1,0 +1,315 @@
+#!/bin/bash
+###############################################################################
+#
+# IPFire.org - An Open Source Firewall                                        #
+# Copyright (C) 2026 - IPFire Team  <info@ipfire.org>                         #
+#
+# This program is free software: you can redistribute it and/or modify        #
+# it under the terms of the GNU General Public License as published by        #
+# the Free Software Foundation, either version 3 of the License, or           #
+# (at your option) any later version.                                         #
+#
+# This program is distributed in the hope that it will be useful,             #
+# but WITHOUT ANY WARRANTY; without even the implied warranty of              #
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the               #
+# GNU General Public License for more details.                                #
+#
+# You should have received a copy of the GNU General Public License           #
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.       #
+#
+###############################################################################
+
+readonly SYNC_PATH="/var/lib/knot-resolver/zones"
+readonly UPDATE_LOCK="/var/ipfire/dns/rpz-update.lock"
+readonly CUSTOM_CONFIG="/var/ipfire/dns/custom_dnsbl.json"
+
+# ---------------------------------------------------------------------------
+# FILE LOGGING SWITCH
+#
+#   ENABLE_FILE_LOGGING=1  -> also log to $LOG_FILE
+#   ENABLE_FILE_LOGGING=0  -> syslog only (default)
+#
+# Can be overridden by the environment (RPZ_UPDATE_FILE_LOG=1|0) and by the
+# --log / --no-log command line switches (command line wins).
+# ---------------------------------------------------------------------------
+ENABLE_FILE_LOGGING=0
+LOG_FILE="${RPZ_UPDATE_LOG_FILE:-/var/log/rpz-update.log}"
+
+if [ -n "${RPZ_UPDATE_FILE_LOG:-}" ]; then
+	case "${RPZ_UPDATE_FILE_LOG}" in
+		1|true|TRUE|yes|YES|on|ON)   ENABLE_FILE_LOGGING=1 ;;
+		0|false|FALSE|no|NO|off|OFF) ENABLE_FILE_LOGGING=0 ;;
+	esac
+fi
+
+readonly ZONE_SYNC_ARGS=(
+	"--quiet"
+	"--path=${SYNC_PATH}"
+	"--secure"
+)
+
+# --- logging helpers -------------------------------------------------------
+log_msg() {
+	local priority="$1"; shift
+	local message="$*"
+	local ts
+	ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 'unknown-time')"
+
+	if [ "${ENABLE_FILE_LOGGING:-0}" = "1" ]; then
+		printf '%s update-rpzs: %s\n' "${ts}" "${message}" >> "${LOG_FILE}" 2>/dev/null || true
+	fi
+
+	if [ -n "${priority}" ]; then
+		logger -p "${priority}" -t update-rpzs "${message}" 2>/dev/null || true
+	else
+		logger -t update-rpzs "${message}" 2>/dev/null || true
+	fi
+}
+log_info() { log_msg "" "$@"; }
+log_err()  { log_msg "daemon.err" "$@"; }
+
+init_file_log() {
+	[ "${ENABLE_FILE_LOGGING}" = "1" ] || return 0
+	local dir size
+	dir="$(dirname "${LOG_FILE}")"
+	mkdir -p "${dir}" 2>/dev/null || return 0
+	touch "${LOG_FILE}" 2>/dev/null || return 0
+	chmod 0644 "${LOG_FILE}" 2>/dev/null || true
+
+	# Rotate once at 5 MiB to prevent unbounded growth
+	size="$(stat -c %s "${LOG_FILE}" 2>/dev/null || echo 0)"
+	if [ "${size}" -gt 5242880 ] 2>/dev/null; then
+		mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null || true
+		touch "${LOG_FILE}" 2>/dev/null || true
+	fi
+}
+
+usage() {
+	cat <<'EOF'
+Usage: update-rpzs [--log|--no-log] [--log-file=PATH] [--log-file PATH]
+
+  --log, --enable-file-logging     Enable logging to file
+  --no-log, --disable-file-logging Disable logging to file (syslog only)
+  --log-file PATH                  Log file path (default: /var/log/rpz-update.log)
+  -h, --help                       Show this help
+
+Environment:
+  RPZ_UPDATE_FILE_LOG=1|0          Enable/disable file logging
+  RPZ_UPDATE_LOG_FILE=/path        Override log file path
+EOF
+}
+
+parse_args() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--log|--enable-file-logging)
+				ENABLE_FILE_LOGGING=1 ;;
+			--no-log|--disable-file-logging)
+				ENABLE_FILE_LOGGING=0 ;;
+			--log-file)
+				shift
+				if [ $# -eq 0 ]; then
+					echo "Missing argument for --log-file" >&2
+					exit 2
+				fi
+				LOG_FILE="$1" ;;
+			--log-file=*)
+				LOG_FILE="${1#--log-file=}" ;;
+			-h|--help)
+				usage; exit 0 ;;
+			*)
+				# Ignore unknown args (backwards compatibility, e.g. from dnsctrl)
+				;;
+		esac
+		shift
+	done
+}
+
+custom_zone_enabled() {
+	local wanted_zone="$1"
+	local zone enabled rest
+
+	while IFS=',' read -r zone enabled rest; do
+		[ "${zone}" = "${wanted_zone}" ] || continue
+		[ "${enabled}" = "on" ]
+		return
+	done < /var/ipfire/dns/dnsbl
+
+	return 1
+}
+
+# Return 0 if the host part of a URL is an IP literal, 1 if it is a name.
+url_is_ip_host() {
+	local url="$1"
+	local host="${url#*://}"
+
+	host="${host%%[/?#]*}"
+	host="${host##*@}"
+
+	if [[ "${host}" == \[* ]]; then
+		return 0
+	fi
+
+	host="${host%%:*}"
+
+	if [[ "${host}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+		return 0
+	fi
+
+	if [[ "${host}" =~ ^[0-9]+$ ]] || [[ "${host}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+		return 0
+	fi
+
+	return 1
+}
+
+update_custom_rpzs() {
+	local zone url target tmp etag etag_new http_code curl_err_file curl_error
+	local failed=0
+	local -a curl_args
+
+	[ -s "${CUSTOM_CONFIG}" ] || return 0
+
+	while IFS=$'\t' read -r zone url; do
+		[[ "${zone}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$ ]] || continue
+		[[ "${url}" == https://* ]] || continue
+		custom_zone_enabled "${zone}" || continue
+
+		target="${SYNC_PATH}/${zone}.zone"
+		tmp="$(mktemp "${SYNC_PATH}/.${zone}.XXXXXX")"
+		etag="${SYNC_PATH}/.${zone}.etag"
+		etag_new="${etag}.new.$$"
+		curl_err_file="$(mktemp "${SYNC_PATH}/.${zone}.curl.XXXXXX")"
+		curl_args=(
+			"--silent" "--show-error" "--fail" "--location"
+			"--proto" "=https" "--proto-redir" "=https"
+			"--connect-timeout" "30" "--retry" "2"
+			"--remote-time" "--etag-save" "${etag_new}"
+			"--output" "${tmp}" "--write-out" "%{http_code}"
+		)
+
+		# TLS verification ON for domain names, OFF only for IP literals
+		if url_is_ip_host "${url}"; then
+			curl_args+=( "--insecure" )
+			log_info "Custom RPZ ${zone}: IP-literal URL, curl --insecure: ${url}"
+		fi
+
+		[ ! -s "${etag}" ] || curl_args+=( "--etag-compare" "${etag}" )
+		[ ! -e "${target}" ] || curl_args+=( "--time-cond" "${target}" )
+
+		if ! http_code="$(/usr/bin/curl "${curl_args[@]}" "${url}" 2>"${curl_err_file}")"; then
+			curl_error="$(tr '\n' ' ' < "${curl_err_file}")"
+			log_err "Failed to download custom RPZ ${url}: ${curl_error}"
+			rm -f "${tmp}" "${etag_new}" "${curl_err_file}"
+			failed=1
+			continue
+		fi
+		rm -f "${curl_err_file}"
+
+		if [ "${http_code}" = "304" ]; then
+			rm -f "${tmp}"
+			[ ! -s "${etag_new}" ] || mv -f "${etag_new}" "${etag}"
+			log_info "Custom RPZ ${zone} not modified (HTTP 304)"
+			continue
+		fi
+
+		if [ "${http_code}" != "200" ]; then
+			log_err "Unexpected HTTP status ${http_code} from ${url}"
+			rm -f "${tmp}" "${etag_new}"
+			failed=1
+			continue
+		fi
+
+		if grep -Eiq '<html([[:space:]]|>)' "${tmp}" || ! grep -Eiq '(^|[[:space:]])SOA([[:space:]]|$)' "${tmp}"; then
+			log_err "Rejected invalid custom RPZ data from ${url}"
+			rm -f "${tmp}" "${etag_new}"
+			failed=1
+			continue
+		fi
+
+		if [ ! -e "${target}" ] || ! cmp -s "${tmp}" "${target}"; then
+			chown knot-resolver:knot-resolver "${tmp}"
+			chmod 0644 "${tmp}"
+			[ "$(stat -c %Y "${tmp}")" -eq 0 ] && touch "${tmp}"
+			mv -f "${tmp}" "${target}"
+			log_info "Updated custom RPZ ${zone}"
+		else
+			if [ "$(stat -c %Y "${tmp}")" -gt 0 ]; then
+				touch -r "${tmp}" "${target}"
+			else
+				touch "${target}"
+			fi
+			rm -f "${tmp}"
+		fi
+
+		if [ -s "${etag_new}" ]; then
+			mv -f "${etag_new}" "${etag}"
+		else
+			rm -f "${etag_new}" "${etag}"
+		fi
+	done <<< "$(jq -r '.[] | select(.custom == true) | [.zone, .url] | @tsv' "${CUSTOM_CONFIG}")"
+
+	return ${failed}
+}
+
+main() {
+	local name primary zone _zone enabled rest
+	local failed=0 rc=0
+	local -A primaries=()
+	local -A all_zones=()
+
+	init_file_log
+	if [ "${ENABLE_FILE_LOGGING}" = "1" ]; then
+		log_info "RPZ update starting (file logging: on, file: ${LOG_FILE})"
+	else
+		log_info "RPZ update starting (file logging: off)"
+	fi
+
+	while IFS=$'\t' read -r name zone primary; do
+		while IFS=$',' read -r _zone enabled rest; do
+			[ "${zone}" = "${_zone}" ] || continue
+			[ "${enabled}" = "on" ] || break
+			all_zones["${zone}"]="${primary}"
+			primaries["${primary}"]=1
+		done < /var/ipfire/dns/dnsbl
+	done <<< "$(jq -r '.[] | [.name, .zone, .primary] | @tsv' /var/ipfire/dns/dnsbl.json)"
+
+	for primary in "${!primaries[@]}"; do
+		local zones=()
+
+		for zone in "${!all_zones[@]}"; do
+			if [ "${all_zones["${zone}"]}" = "${primary}" ]; then
+				zones+=( "${zone}" )
+			fi
+		done
+
+		if setpriv --reuid="knot-resolver" --regid="knot-resolver" --init-groups \
+			zone-sync "${ZONE_SYNC_ARGS[@]}" --primary="${primary}" "${zones[@]}"; then
+			for zone in "${zones[@]}"; do
+				touch "${SYNC_PATH}/.${zone}.last-attempt"
+			done
+		else
+			rc=$?
+			log_err "zone-sync failed for primary ${primary} (exit ${rc})"
+			failed="${rc}"
+		fi
+	done
+
+	update_custom_rpzs
+	rc=$?
+	[ "${rc}" -ne 0 ] && failed="${rc}"
+
+	/usr/local/bin/dnsctrl reload
+
+	log_info "RPZ update finished (status: ${failed})"
+	return ${failed}
+}
+
+# Parse --log / --no-log / --log-file switches first (so --help works before locking)
+parse_args "$@"
+
+# Serialize official and custom RPZ updates with a file lock
+exec 9>"${UPDATE_LOCK}"
+/usr/bin/flock 9
+
+main || exit $?
