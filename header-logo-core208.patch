@@ -1,0 +1,55 @@
+--- a/var/ipfire/header.pl
++++ b/var/ipfire/header.pl
+@@ -194,11 +194,11 @@
+ 	<body>
+ 		<header class="header container">
+ 			<h1 class="logo">
+-				<a href="https://www.ipfire.org">IPFire_</a>
++				<a href="/cgi-bin/index.cgi"><img class="header-logo-img" src="/images/IPFire.png" alt="IPFire" /></a>
+ END
+ ;
+ 	if ($settings{'WINDOWWITHHOSTNAME'} ne 'off') {
+-		print "&dash; " . &Header::escape("$settings{'HOSTNAME'}.$settings{'DOMAINNAME'}");
++		print &Header::escape("$settings{'HOSTNAME'}.$settings{'DOMAINNAME'}");
+ 	}
+ 
+ print <<END
+--- a/srv/web/ipfire/html/assets/css/ipfire.css
++++ b/srv/web/ipfire/html/assets/css/ipfire.css
+@@ -278,7 +278,7 @@
+ .header {
+ 	display: flex;
+ 	flex-wrap: wrap;
+-	align-items: center;
++	align-items: flex-end;
+ 	justify-content: space-between;
+ 	gap: 0 1.5rem;
+ 
+@@ -286,6 +286,9 @@
+ }
+ 
+ .header .logo {
++	display: flex;
++	align-items: flex-end;
++	gap: 0.75rem;
+ 	margin-bottom: 0.25rem;
+ 
+ 	color: var(--color-primary);
+@@ -299,6 +302,17 @@
+ 	text-decoration: none;
+ }
+ 
++.header-logo-img {
++	display: block;
++	height: 8rem;
++	width: auto;
++}
++
++.header-traffic {
++	align-self: flex-end;
++	margin-bottom: 0.35rem;
++}
++
+ /* The navigation bar with the menu */
+ .navbar {
+ 	min-height: 2.4rem;
