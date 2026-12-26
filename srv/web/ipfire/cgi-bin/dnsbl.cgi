@@ -20,10 +20,9 @@
 ###############################################################################
 
 use strict;
+use Digest::SHA qw(sha256_hex);
 use JSON::PP;
 use Net::LibIDN2 ':all';
-use Digest::SHA qw(sha256_hex);
-use File::Basename qw(basename);
 
 # enable only the following on debugging purpose
 #use warnings;
@@ -34,7 +33,10 @@ require "${General::swroot}/lang.pl";
 require "${General::swroot}/header.pl";
 require "${General::swroot}/network-functions.pl";
 
-my %color = ();
+use UI::Form;
+use UI::Table;
+use UI::Validate;
+
 my %mainsettings = ();
 my %settings = ();
 my %cgiparams = ();
@@ -54,14 +56,15 @@ my $settings_file = "${General::swroot}/dns/dnsbl";
 # File which contains the elements of the custom allow and block lists.
 my $custom_domains_file = "${General::swroot}/dns/custom_domains";
 
-# File which contains user supplied RPZ feeds.  Keeping this separate from
-# dnsbl.json prevents Core updates from overwriting locally configured feeds.
+# File which contains user supplied RPZ feeds. Keeping this separate from
+# dnsbl.json prevents Core Updates from overwriting locally configured feeds.
 my $custom_dnsbl_json_file = "${General::swroot}/dns/custom_dnsbl.json";
+
+# Directory which contains the downloaded RPZ zone files.
 my $rpz_directory = "/var/lib/knot-resolver/zones";
 
-# Read-in main settings, for language, theme and colors.
+# Read-in main settings, for language and theme.
 &General::readhash("${General::swroot}/main/settings", \%mainsettings);
-&General::readhash("/srv/web/ipfire/html/themes/ipfire/include/colors.txt", \%color);
 
 # Get the available network zones, based on the config type of the system and store
 # the list of zones in an array.
@@ -69,30 +72,34 @@ my @network_zones = &Network::get_available_network_zones();
 
 # Get the available filter categories.
 #
-# Open the JSON file.
-open(DNSBL, $dnsbl_json_file);
-
-# Read-in the dnsbl.json file content and append the lines to a string.
-my $json_file = join("\n", <DNSBL>);
-
-# Close file handle.
-close(DNSBL);
+# Read-in the dnsbl.json file content.
+my $json_file = &General::read_file($dnsbl_json_file);
 
 # Call the JSON parser to parse the dnsbl.json file content.
 if ($json_file) {
 	$dnsbl = decode_json($json_file);
 }
 
+$dnsbl = [] unless (ref($dnsbl) eq "ARRAY");
+
 # Append custom lists to the built-in catalogue at runtime.
 my $custom_dnsbl = [];
+
 if (-f $custom_dnsbl_json_file) {
-	if (open(CUSTOM_DNSBL, $custom_dnsbl_json_file)) {
-		my $custom_json = join("\n", <CUSTOM_DNSBL>);
-		close(CUSTOM_DNSBL);
-		eval { $custom_dnsbl = decode_json($custom_json) if ($custom_json); };
+	my $custom_json = &General::read_file($custom_dnsbl_json_file);
+
+	if ($custom_json) {
+		eval { $custom_dnsbl = decode_json($custom_json); };
 		$custom_dnsbl = [] if ($@ || ref($custom_dnsbl) ne "ARRAY");
 	}
+
+	# Only keep entries which look like lists. A malformed entry must not
+	# break the whole page.
+	@{ $custom_dnsbl } = grep {
+		(ref($_) eq "HASH") && $_->{'zone'} && $_->{'name'}
+	} @{ $custom_dnsbl };
 }
+
 push(@{ $dnsbl }, @{ $custom_dnsbl });
 
 my @errormessages = ();
@@ -104,7 +111,7 @@ my @infomessages = ();
 &Header::getcgihash(\%cgiparams);
 
 # Add a custom RPZ feed.
-if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
+if ($cgiparams{'ACTION'} eq _('Add Custom List')) {
 	my $name = $cgiparams{'CUSTOM_LIST_NAME'} || "";
 	my $url = $cgiparams{'CUSTOM_LIST_URL'} || "";
 	my $description = $cgiparams{'CUSTOM_LIST_DESCRIPTION'} || "";
@@ -114,63 +121,92 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 		s/^\s+|\s+$//g;
 	}
 
-	push(@errormessages, $Lang::tr{'dnsbl custom list name required'}) unless ($name);
-	push(@errormessages, $Lang::tr{'dnsbl custom list url invalid'})
-		unless ($url =~ m{^https://[A-Za-z0-9][A-Za-z0-9.:-]*(?:/[^\s]*)?$});
-	push(@errormessages, $Lang::tr{'dnsbl custom list url exists'})
-		if (grep { ($_->{'url'} || "") eq $url } @{ $custom_dnsbl });
+	unless ($name) {
+		push(@errormessages, _('A name for the custom list is required.'));
+		&UI::Validate::mark("CUSTOM_LIST_NAME");
+	}
+
+	unless ($url =~ m{^https://[A-Za-z0-9][A-Za-z0-9.:-]*(?:/[^\s]*)?$}) {
+		push(@errormessages, _('The URL of the custom list is invalid. Only HTTPS URLs are supported.'));
+		&UI::Validate::mark("CUSTOM_LIST_URL");
+	}
+
+	if (grep { ($_->{'url'} || "") eq $url } @{ $custom_dnsbl }) {
+		push(@errormessages, _('A custom list with this URL already exists.'));
+		&UI::Validate::mark("CUSTOM_LIST_URL");
+	}
 
 	unless (@errormessages) {
 		my $zone = "custom-" . substr(sha256_hex($url), 0, 16) . ".rpz";
 		my $entry = {
-			name => $name, zone => $zone, primary => "localhost",
-			description => ($description || $Lang::tr{'dnsbl custom rpz list'}),
-			license => $license, url => $url,
-			custom => JSON::PP::true,
+			name        => $name,
+			zone        => $zone,
+			primary     => "localhost",
+			description => ($description || _('Custom RPZ List')),
+			license     => $license,
+			url         => $url,
+			custom      => JSON::PP::true,
 		};
+
 		push(@{ $custom_dnsbl }, $entry);
 		&write_custom_lists($custom_dnsbl_json_file, $custom_dnsbl);
 		push(@{ $dnsbl }, $entry);
 
-		&readsettings("$settings_file", \%settings);
+		# Enable the new list right away.
+		&General::readhasharray("$settings_file", \%settings, 1) if (-f "$settings_file");
 		$settings{$zone} = [ "on", "", "", "", "" ];
-		&writesettings("$settings_file", \%settings);
+		&General::writehasharray("$settings_file", \%settings, 1);
+
 		&General::system_background("/usr/local/bin/dnsctrl", "sync-rpzs");
-		push(@infomessages, "$Lang::tr{'dnsbl custom list added'}: $name");
+		push(@infomessages, _('Custom list added') . ": $name");
 	}
 
 # Delete a custom RPZ feed.
 } elsif ($cgiparams{'ACTION'} eq "DELETE_CUSTOM_LIST") {
 	my $zone = $cgiparams{'ZONE'} || "";
 	my ($item) = grep { $_->{'custom'} && $_->{'zone'} eq $zone } @{ $custom_dnsbl };
+
 	if ($item) {
 		@{ $custom_dnsbl } = grep { $_->{'zone'} ne $zone } @{ $custom_dnsbl };
 		&write_custom_lists($custom_dnsbl_json_file, $custom_dnsbl);
-		&readsettings("$settings_file", \%settings);
+
+		&General::readhasharray("$settings_file", \%settings, 1) if (-f "$settings_file");
 		delete($settings{$zone});
-		&writesettings("$settings_file", \%settings);
-		unlink("${rpz_directory}/${zone}.zone");
-		unlink("${rpz_directory}/.${zone}.last-attempt");
-		unlink("${rpz_directory}/.${zone}.etag");
+		&General::writehasharray("$settings_file", \%settings, 1);
+
+		# Remove the downloaded zone and its update metadata. The zone
+		# name comes from custom_dnsbl.json, so only ever use it as a
+		# plain file name.
+		if ($zone =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/) {
+			unlink("${rpz_directory}/${zone}.zone");
+			unlink("${rpz_directory}/.${zone}.last-attempt");
+			unlink("${rpz_directory}/.${zone}.etag");
+		}
+
 		@{ $dnsbl } = grep { $_->{'zone'} ne $zone } @{ $dnsbl };
+
 		&General::system_background("/usr/local/bin/dnsctrl", "reload");
-		push(@infomessages, "$Lang::tr{'dnsbl custom list deleted'}: " . $item->{'name'});
+		push(@infomessages, _('Custom list deleted') . ": " . $item->{'name'});
 	} else {
-		push(@errormessages, $Lang::tr{'dnsbl custom list delete not found'});
+		push(@errormessages, _('The custom list could not be found.'));
 	}
 
 # Save settings on main page.
-} elsif ($cgiparams{'ACTION'} eq "$Lang::tr{'save'}") {
+} elsif ($cgiparams{'ACTION'} eq _('Save')) {
 	my %tmphash;
 
 	# Read-in settings file.
-	&readsettings("$settings_file", \%settings);
+	&General::readhasharray("$settings_file", \%settings, 1);
 
 	# Loop through the list of known blocklists.
 	foreach my $list (@{ $dnsbl }) {
 		# Assign stored or default values.
 		my $zone = $list->{'zone'};
 		my $enabled = $cgiparams{$zone} || "";
+
+		# Treat anything else than "on" as disabled.
+		$enabled = "" unless ($enabled eq "on");
+
 		my $comment = $settings{$zone}[1] || "";
 		my $enabled_zones = $settings{$zone}[2] || "";
 		my $custom_acl = $settings{$zone}[3] || "";
@@ -181,14 +217,17 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 	}
 
 	# Write config hash.
-	&writesettings("$settings_file", \%tmphash);
+	&General::writehasharray("$settings_file", \%tmphash, 1);
 
 	# Sync RPZs
 	&General::system_background("/usr/local/bin/dnsctrl", "sync-rpzs");
 
 # Save changed zone ACL
-} elsif ($cgiparams{'ACTION'} eq "$Lang::tr{'update'}") {
+} elsif ($cgiparams{'ACTION'} eq _('Update')) {
 	my %tmphash;
+
+	# The list information can be edited for custom lists. Built-in
+	# lists only allow changing the ACL.
 	my $old_zone = $cgiparams{'ZONE'} || "";
 	my $new_name = $cgiparams{'LIST_NAME'} || "";
 	my $new_zone = $cgiparams{'LIST_ZONE'} || "";
@@ -196,14 +235,16 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 	my $new_description = $cgiparams{'LIST_DESCRIPTION'} || "";
 	my $new_license = $cgiparams{'LIST_LICENSE'} || "";
 	my $new_url = $cgiparams{'LIST_URL'} || "";
+
 	for ($new_name, $new_zone, $new_primary, $new_description, $new_license, $new_url) {
 		s/^\s+|\s+$//g;
 	}
-	my $edited_list = &get_list($old_zone);
-	push(@errormessages, $Lang::tr{'dnsbl custom list edit not found'}) unless ($edited_list);
 
-	# Built-in catalogue metadata is read-only.  Always use the trusted values
-	# instead of accepting altered fields from a forged POST request.
+	my $edited_list = &get_list($old_zone);
+
+	# Built-in catalogue metadata is read-only. Always use the trusted
+	# values instead of accepting altered fields from a forged POST
+	# request.
 	if ($edited_list && !$edited_list->{'custom'}) {
 		$new_name = $edited_list->{'name'};
 		$new_zone = $edited_list->{'zone'};
@@ -211,32 +252,61 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 		$new_description = $edited_list->{'description'};
 		$new_license = $edited_list->{'license'};
 	}
-	push(@errormessages, $Lang::tr{'dnsbl custom list name required'}) unless ($new_name);
-	push(@errormessages, $Lang::tr{'dnsbl custom list zone invalid'})
-		unless ($new_zone =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/);
-	push(@errormessages, $Lang::tr{'dnsbl custom list primary required'}) unless ($new_primary);
-	push(@errormessages, $Lang::tr{'dnsbl custom list zone exists'})
-		if ($new_zone ne $old_zone && grep { $_->{'zone'} eq $new_zone } @{ $dnsbl });
-	if ($edited_list && $edited_list->{'custom'}) {
-		push(@errormessages, $Lang::tr{'dnsbl custom list url invalid'})
-			unless ($new_url =~ m{^https://[A-Za-z0-9][A-Za-z0-9.:-]*(?:/[^\s]*)?$});
-		push(@errormessages, $Lang::tr{'dnsbl custom list url exists'})
-			if (grep { $_->{'zone'} ne $old_zone && ($_->{'url'} || "") eq $new_url } @{ $custom_dnsbl });
+
+	if ($edited_list) {
+		unless ($new_name) {
+			push(@errormessages, _('A name for the list is required.'));
+			&UI::Validate::mark("LIST_NAME");
+		}
+
+		unless ($new_zone =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/) {
+			push(@errormessages, _('The zone of the list is invalid.'));
+			&UI::Validate::mark("LIST_ZONE");
+		}
+
+		unless ($new_primary) {
+			push(@errormessages, _('A primary server for the list is required.'));
+			&UI::Validate::mark("LIST_PRIMARY");
+		}
+
+		if (($new_zone ne $old_zone) && grep { $_->{'zone'} eq $new_zone } @{ $dnsbl }) {
+			push(@errormessages, _('A list with this zone already exists.'));
+			&UI::Validate::mark("LIST_ZONE");
+		}
+
+		if ($edited_list->{'custom'}) {
+			unless ($new_url =~ m{^https://[A-Za-z0-9][A-Za-z0-9.:-]*(?:/[^\s]*)?$}) {
+				push(@errormessages, _('The URL of the custom list is invalid. Only HTTPS URLs are supported.'));
+				&UI::Validate::mark("LIST_URL");
+			}
+
+			if (grep { $_->{'zone'} ne $old_zone && ($_->{'url'} || "") eq $new_url } @{ $custom_dnsbl }) {
+				push(@errormessages, _('A custom list with this URL already exists.'));
+				&UI::Validate::mark("LIST_URL");
+			}
+		}
 	}
 
 	# Assign ACL to arrays.
 	my @enabled_zones = split(/\|/, $cgiparams{'ENABLED_ZONES'});
 	my @custom_acl = split(/\s+/, $cgiparams{'CUSTOM_ACL'});
 
+	# Check if the list is known.
+	unless (defined($edited_list)) {
+		push(@errormessages, _('Invalid Input'));
+		&UI::Validate::mark("ZONE");
+	}
+
 	# Check if the given network zones are valid.
 	foreach my $enabled_zone (@enabled_zones) {
 		# Convert the current processed enabled zone into lower case format.
 		my $enabled_zone_lc = lc($enabled_zone);
 
-		# Check if the zone is known.
-		unless (grep(/$enabled_zone_lc/, @network_zones)) {
+		# Check if the zone is known (red cannot be selected).
+		unless (($enabled_zone_lc ne "red") && (grep { $_ eq $enabled_zone_lc } @network_zones)) {
 			# Display error message about unknown network zone.
-			push(@errormessages, "$enabled_zone - $Lang::tr{'unknown network zone'}");
+			push(@errormessages, "@{[ &Header::escape($enabled_zone) ]} - @{[ _('Unknown Network Zone') ]}");
+			&UI::Validate::mark("ENABLED_ZONES");
 		}
 	}
 
@@ -244,8 +314,9 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 	foreach my $address (@custom_acl) {
 		next unless($address);
 
-		if ((!&Network::check_ip_address($address)) && (!&Network::check_subnet($address))) {
-			push(@errormessages, "$address - $Lang::tr{'guardian invalid address or subnet'}");
+		if (!&Network::check_ip_address_or_subnet($address)) {
+			push(@errormessages, "@{[ &Header::escape($address) ]} - @{[ _('Invalid host address or subnet.') ]}");
+			&UI::Validate::mark("CUSTOM_ACL");
 		}
 	}
 
@@ -255,7 +326,7 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 	# Only go further, if there was no error message.
 	unless (scalar @errormessages) {
 		# Read-in settings file.
-		&readsettings("$settings_file", \%settings);
+		&General::readhasharray("$settings_file", \%settings, 1);
 
 		# Assign nice human read-able variables.
 		my $zone = $old_zone;
@@ -268,18 +339,21 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 		# Copy stored settings into temporary hash.
 		%tmphash = %settings;
 
-		# Update the values in the temporay hash.
+		# Update the values in the temporay hash. The zone of a custom
+		# list can be renamed, so drop the old entry.
 		delete($tmphash{$zone}) if ($new_zone ne $zone);
 		$tmphash{$new_zone} = [ "$enabled", "$comment", "$enabled_zones", "$custom_acl", "$rest" ];
 
 		# Write the new ACL settings to settings file.
-		&writesettings("$settings_file", \%tmphash);
+		&General::writehasharray("$settings_file", \%tmphash, 1);
 
 		# Only custom catalogue metadata may be changed.
 		if ($edited_list->{'custom'}) {
 			my $old_url = $edited_list->{'url'} || "";
+
 			foreach my $item (@{ $custom_dnsbl }) {
 				next unless ($item->{'zone'} eq $old_zone);
+
 				$item->{'name'} = $new_name;
 				$item->{'zone'} = $new_zone;
 				$item->{'primary'} = $new_primary;
@@ -289,31 +363,41 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 				delete($item->{'update_interval'});
 				last;
 			}
+
 			&write_custom_lists($custom_dnsbl_json_file, $custom_dnsbl);
-			if ($new_url ne $old_url || $new_zone ne $old_zone) {
+
+			# Force a fresh download if the feed has moved. Both zone
+			# names have been validated above / when the list was
+			# created, but check the old one again before using it
+			# as a file name.
+			if (($new_url ne $old_url || $new_zone ne $old_zone) &&
+					($old_zone =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/)) {
 				unlink("${rpz_directory}/.${old_zone}.last-attempt");
 				unlink("${rpz_directory}/.${old_zone}.etag");
 			}
 		}
 
-		if ($new_zone ne $old_zone && -f "${rpz_directory}/${old_zone}.zone") {
+		if (($new_zone ne $old_zone) &&
+				($old_zone =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/) &&
+				(-f "${rpz_directory}/${old_zone}.zone")) {
 			rename("${rpz_directory}/${old_zone}.zone", "${rpz_directory}/${new_zone}.zone");
 		}
 
-		# Reload DNS
+		# Sync RPZs. This also reloads DNS, and picks up a changed
+		# custom feed right away.
 		&General::system_background("/usr/local/bin/dnsctrl", "sync-rpzs");
-		push(@infomessages, ($edited_list->{'custom'} ? $Lang::tr{'dnsbl custom list updated'} : $Lang::tr{'dnsbl acl updated'}) . ": $new_name");
+		push(@infomessages, ($edited_list->{'custom'} ? _('Custom list updated') : _('Access control updated')) . ": $new_name");
 	}
 
 # Save changed custom domains to allow or block
-} elsif ($cgiparams{'CUSTOM_DOMAINS'} eq "$Lang::tr{'save'}") {
+} elsif ($cgiparams{'CUSTOM_DOMAINS'} eq _('Save')) {
 	my @cgi_allowed_domains;
 	my @cgi_blocked_domains;
 	my @ascii_allowed_domains;
 	my @ascii_blocked_domains;
 
 	# Get the current configured custom domains to allow or block
-	&readsettings("$custom_domains_file", \%custom_domains) if (-f "$custom_domains_file");
+	&General::readhasharray("$custom_domains_file", \%custom_domains, 1) if (-f "$custom_domains_file");
 
 	# Grab custom configured domains and assign them to the corresponding arrays.
 	@custom_allowed_domains = @{ $custom_domains{"CUSTOM_ALLOWED_DOMAINS"} } if ($custom_domains{"CUSTOM_ALLOWED_DOMAINS"});
@@ -328,8 +412,13 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 	@cgi_blocked_domains = &General::uniq(@cgi_blocked_domains);
 
 	# Check domains and convert into ascii format.
+	my $errors = scalar @errormessages;
 	@ascii_allowed_domains = &format_domains(\@cgi_allowed_domains, "ascii");
+	&UI::Validate::mark("CUSTOM_ALLOWED_DOMAINS") if (scalar @errormessages > $errors);
+
+	$errors = scalar @errormessages;
 	@ascii_blocked_domains = &format_domains(\@cgi_blocked_domains, "ascii");
+	&UI::Validate::mark("CUSTOM_BLOCKED_DOMAINS") if (scalar @errormessages > $errors);
 
 	# Merge temporary merge both arrays for duplicate and valid check.
 	my @ascii_merged = (@ascii_allowed_domains, @ascii_blocked_domains);
@@ -340,20 +429,23 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 
 	# If a duplicate has been found, raise an error
 	if ($dup) {
-		push(@errormessages, "$dup - $Lang::tr{'dnsbl error domain specified twice'}");
+		push(@errormessages, "@{[ &Header::escape($dup) ]} - @{[ _('The domain cannot be allowed and blocked at the same time.') ]}");
+		&UI::Validate::mark("CUSTOM_ALLOWED_DOMAINS", "CUSTOM_BLOCKED_DOMAINS");
 	}
 
 	# Check allowed domains
 	foreach my $domain (@ascii_allowed_domains) {
-		unless (&General::validfqdn($domain)) {
-			push(@errormessages, "$Lang::tr{'invalid domain name'}: ${domain}");
+		unless (&Network::check_fqdn($domain)) {
+			push(@errormessages, "@{[ _('Invalid domain name.') ]}: @{[ &Header::escape($domain) ]}");
+			&UI::Validate::mark("CUSTOM_ALLOWED_DOMAINS");
 		}
 	}
 
 	# Check blocked domains
 	foreach my $domain (@ascii_blocked_domains) {
-		unless (&General::validfqdn($domain)) {
-			push(@errormessages, "$Lang::tr{'invalid domain name'}: ${domain}");
+		unless (&Network::check_fqdn($domain)) {
+			push(@errormessages, "@{[ _('Invalid domain name.') ]}: @{[ &Header::escape($domain) ]}");
+			&UI::Validate::mark("CUSTOM_BLOCKED_DOMAINS");
 		}
 	}
 
@@ -361,14 +453,16 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 	# the saved allowed domains array
 	$dup = &compare_arrays(\@custom_allowed_domains, \@ascii_blocked_domains);
 	if ($dup) {
-		push(@errormessages, "$dup - $Lang::tr{'dnsbl error domain specified twice'}");
+		push(@errormessages, "@{[ &Header::escape($dup) ]} - @{[ _('The domain cannot be allowed and blocked at the same time.') ]}");
+		&UI::Validate::mark("CUSTOM_BLOCKED_DOMAINS");
 	}
 
 	# Check if a domain from the posted allowed domains array is allready part of
 	# the saved blocked domains array.
 	$dup = &compare_arrays(\@custom_blocked_domains, \@ascii_allowed_domains);
 	if ($dup) {
-		push(@errormessages, "$dup - $Lang::tr{'dnsbl error domain specified twice'}");
+		push(@errormessages, "@{[ &Header::escape($dup) ]} - @{[ _('The domain cannot be allowed and blocked at the same time.') ]}");
+		&UI::Validate::mark("CUSTOM_ALLOWED_DOMAINS");
 	}
 
 	unless (scalar @errormessages) {
@@ -384,48 +478,45 @@ if ($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST") {
 		}
 
 		# Save the domains
-		&writesettings("$custom_domains_file", \%tmp);
+		&General::writehasharray("$custom_domains_file", \%tmp, 1);
 
 		# Reload DNS
 		&General::system_background("/usr/local/bin/dnsctrl", "reload");
 	}
 }
 
-&Header::openpage($Lang::tr{"dnsbl dns firewall"}, 1, '');
+&Header::openpage(_('DNS Firewall'), 1, '');
 
-&Header::openbigbox('100%', 'left');
 
 # Display any error messages
 &Header::errorbox(@errormessages);
-if (@infomessages) {
-	&Header::openbox('100%', 'left', $Lang::tr{'information'});
-	print join("<br>\n", map { &html_escape($_) } @infomessages);
-	&Header::closebox();
-}
+&Header::infobox(map { &Header::escape($_) } @infomessages);
 
-# Decide which page should be displayed.
-if ($cgiparams{'ACTION'} eq "$Lang::tr{'edit'}" ||
-	($cgiparams{'ACTION'} eq "$Lang::tr{'update'}" && @errormessages)) {
+# Decide which page should be displayed (the editor is shown again after an error)
+if (($cgiparams{'ACTION'} eq _('Edit')) ||
+		(($cgiparams{'ACTION'} eq _('Update')) && scalar @errormessages && defined(&get_list($cgiparams{'ZONE'})))) {
 	&show_edit_zone();
-} elsif ($cgiparams{'ACTION'} eq "SHOW_ADD_CUSTOM_LIST" ||
-	($cgiparams{'ACTION'} eq "ADD_CUSTOM_LIST" && @errormessages)) {
+} elsif (($cgiparams{'ACTION'} eq _('Add')) ||
+		(($cgiparams{'ACTION'} eq _('Add Custom List')) && scalar @errormessages)) {
 	&show_add_custom_list();
 } else {
 	&show_mainpage();
 }
 
-&Header::closebigbox();
 &Header::closepage();
 
 #
 ## Function to display the main page.
 #
 sub show_mainpage() {
+	# Show what has been submitted if the custom domains were rejected
+	my $domains_rejected = (($cgiparams{'CUSTOM_DOMAINS'} eq _('Save')) && scalar @errormessages);
+
 	# Read-in settings file
-	&readsettings("$settings_file", \%settings);
+	&General::readhasharray("$settings_file", \%settings, 1);
 
 	# Read-in custom allow and blocklist file.
-	&readsettings("$custom_domains_file", \%custom_domains) if (-f "$custom_domains_file");
+	&General::readhasharray("$custom_domains_file", \%custom_domains, 1) if (-f "$custom_domains_file");
 
 	# Grab the list elements and assign them to the corresponding arrays
 	if (%custom_domains) {
@@ -440,118 +531,102 @@ sub show_mainpage() {
 		}
 	}
 
-	&Header::openbox('100%', 'center', $Lang::tr{"dnsbl lists"});
+	&Header::openbox('100%', 'center', _('Lists'));
 
-print <<END;
-	<form id='main' method='post' action='$ENV{'SCRIPT_NAME'}'></form>
-	<table width='100%' border='0' class='tbl'>
-END
-# Loop through the available blocklists.
-        	foreach my $list (@{ $dnsbl }) {
-			my $name = &html_escape($list->{"name"});
-			my $description = &html_escape($list->{"description"});
-			my $zone = $list->{"zone"};
-			my $download_date = &get_zone_download_date($zone); # <--- Added date lookup
-			my $form_id = "list-" . substr(sha256_hex($zone), 0, 16);
-			my $checked;
+	my $table = UI::Table->new(
+		columns => [
+			{ align => "center", html => 1 },
+			{ html => 1 },
+			{ html => 1 },
+		],
+		header => 0,
+	);
 
-			# Check if the list is enabled.
-			if ($settings{$zone}[0] eq "on") {
-				$checked = "checked='checked'";
-			}
+	# Loop through the available blocklists.
+	foreach my $list (@{ $dnsbl }) {
+		my $zone = $list->{"zone"};
+		my $zone_html = &Header::escape($zone);
 
-print <<END;
-		<tr>
-			<td width='5%' class="text-center">
-				<input type='checkbox' form='main' name='$zone' id='$zone' value='on' $checked>
-			</td>
-			<td width='20%'>
-				<strong>$name</strong>
-			</td>
-			<td width='70%'>
-				$description
-				<br><small style='color: #666;'><strong>Updated:</strong> $download_date</small>
-			</td>
-			<td width='5%' align='center' style='white-space: nowrap;'>
-				<form id='$form_id' method='post' action='$ENV{'SCRIPT_NAME'}' style='display:none'></form>
-				<input type='hidden' form='$form_id' name='ACTION' value='$Lang::tr{'edit'}'>
-				<input type='image' form='$form_id' name='$Lang::tr{'edit'}' src='/images/edit.gif' alt='$Lang::tr{'edit'}' title='$Lang::tr{'edit'}' style='vertical-align:middle'>
-				<input type='hidden' form='$form_id' name='ZONE' value='$zone'>
-				@{[ $list->{'custom'} ? "<form id='delete-$zone' method='post' action='$ENV{'SCRIPT_NAME'}' style='display:none'></form><input type='hidden' form='delete-$zone' name='ZONE' value='$zone'><input type='hidden' form='delete-$zone' name='ACTION' value='DELETE_CUSTOM_LIST'><input type='image' form='delete-$zone' src='/images/delete.gif' alt='$Lang::tr{'delete'}' title='$Lang::tr{'dnsbl custom list delete'}' style='vertical-align:middle' onclick=\"return confirm('$Lang::tr{'dnsbl custom list delete confirm'}');\">" : "" ]}
-			</td>
-		</tr>
-END
+		my @actions = (
+			{ action => _('Edit'), image => "edit", hidden => { ZONE => $zone } },
+		);
+
+		# Custom lists can be deleted again.
+		if ($list->{'custom'}) {
+			push(@actions, {
+				action  => "DELETE_CUSTOM_LIST",
+				image   => "delete",
+				title   => _('Delete Custom List'),
+				confirm => _('Do you really want to delete this custom list?'),
+				hidden  => { ZONE => $zone },
+			});
 		}
 
-print <<END;
+		$table->add_row([
+			"<input type='checkbox' form='main' name='$zone_html' id='$zone_html' value='on' @{[ &Header::checked($settings{$zone}[0] eq 'on') ]}>",
+			"<strong>" . &Header::escape($list->{"name"}) . "</strong>",
+			&Header::escape($list->{"description"}) .
+				"<br><small><strong>" . &Header::escape(_('Updated')) . ":</strong> " .
+				&Header::escape(&get_zone_download_date($zone)) . "</small>",
+		],
+			actions => \@actions,
+		);
+	}
 
-	</table>
+	print $table->render();
 
-	<br>
+	# The checkboxes in the table belong to this form
+	my $form = UI::Form->new(id => "main");
 
-	<div align='right'>
-		<button type='submit' form='show-add-list' name='ACTION' value='SHOW_ADD_CUSTOM_LIST'>$Lang::tr{'add'}</button>
-		<input type='submit' form='main' name='ACTION' value='$Lang::tr{'save'}'>
-		<form id='show-add-list' method='post' action='$ENV{'SCRIPT_NAME'}'></form>
-	</div>
-END
+	$form->submit_to(_('Add'), hidden => { ACTION => _('Add') });
+	$form->submit(_('Save'));
+
+	print $form->render();
 
 	&Header::closebox();
 
 	# Section for custom allow and blocklist.
-	&Header::openbox('100%', 'center', $Lang::tr{"dnsbl custom block and allow list"});
+	&Header::openbox('100%', 'center', _('Custom Block and Allow List'));
 
-print <<END;
-	<form method='post' action='$ENV{'SCRIPT_NAME'}'>
-		<table class="form">
-			<tr>
-				<td>
-					$Lang::tr{"urlfilter blocked domains"}
-				</td>
+	my $form = UI::Form->new();
 
-				<td>
-					<textarea name='CUSTOM_BLOCKED_DOMAINS' rows='8'
-						>@{[ join("\n", @custom_blocked_domains) ]}</textarea>
-				</td>
-			</tr>
+	$form->textarea("CUSTOM_BLOCKED_DOMAINS", _('Blocked Domains (one per line)'),
+		value => $domains_rejected ? $cgiparams{'CUSTOM_BLOCKED_DOMAINS'} : join("\n", @custom_blocked_domains), rows => 8);
+	$form->textarea("CUSTOM_ALLOWED_DOMAINS", _('Allowed Domains (one per line)'),
+		value => $domains_rejected ? $cgiparams{'CUSTOM_ALLOWED_DOMAINS'} : join("\n", @custom_allowed_domains), rows => 8);
 
-			<tr>
-				<td>
-					$Lang::tr{"urlfilter allowed domains"}
-				</td>
+	$form->submit(_('Save'), name => "CUSTOM_DOMAINS");
 
-				<td>
-					<textarea name='CUSTOM_ALLOWED_DOMAINS' rows='8'
-						>@{[ join("\n", @custom_allowed_domains) ]}</textarea>
-				</td>
-			</tr>
-
-			<tr class="action">
-				<td colspan="2">
-					<input type='submit' name='CUSTOM_DOMAINS' value='$Lang::tr{'save'}'>
-				</td>
-			</tr>
-		</table>
-	</form>
-END
+	print $form->render();
 
 	&Header::closebox();
 }
 
+#
+## Function to add a custom RPZ feed.
+#
 sub show_add_custom_list() {
-	&Header::openbox('100%', 'center', $Lang::tr{'dnsbl custom list add'});
-print <<END;
-	<form method='post' action='$ENV{'SCRIPT_NAME'}'>
-		<table class='form'>
-			<tr><td width='25%'>$Lang::tr{'dnsbl custom list name'}</td><td><input type='text' name='CUSTOM_LIST_NAME' required maxlength='80' value='@{[ &html_escape($cgiparams{'CUSTOM_LIST_NAME'}) ]}'></td></tr>
-			<tr><td>$Lang::tr{'dnsbl custom list url'}</td><td><input type='url' name='CUSTOM_LIST_URL' required placeholder='https://example.org/list.rpz' value='@{[ &html_escape($cgiparams{'CUSTOM_LIST_URL'}) ]}'></td></tr>
-			<tr><td>$Lang::tr{'description'}</td><td><input type='text' name='CUSTOM_LIST_DESCRIPTION' maxlength='200' value='@{[ &html_escape($cgiparams{'CUSTOM_LIST_DESCRIPTION'}) ]}'></td></tr>
-			<tr><td>$Lang::tr{'dnsbl custom list license'}</td><td><input type='text' name='CUSTOM_LIST_LICENSE' maxlength='100' value='@{[ &html_escape($cgiparams{'CUSTOM_LIST_LICENSE'}) ]}'></td></tr>
-			<tr><td colspan='2'><small>$Lang::tr{'dnsbl custom list help'}</small></td></tr>
-			<tr class='action'><td colspan='2'><button type='submit' name='ACTION' value='BACK' formnovalidate>$Lang::tr{'back'}</button> <button type='submit' name='ACTION' value='ADD_CUSTOM_LIST'>$Lang::tr{'dnsbl custom list add'}</button></td></tr>
-		</table>
-	</form>
-END
+	&Header::openbox('100%', 'center', _('Add Custom List'));
+
+	my $form = UI::Form->new();
+
+	$form->text("CUSTOM_LIST_NAME", _('Name'),
+		value => $cgiparams{'CUSTOM_LIST_NAME'}, required => 1, maxlength => 80);
+	$form->text("CUSTOM_LIST_URL", _('URL'), type => "url",
+		value => $cgiparams{'CUSTOM_LIST_URL'}, required => 1,
+		placeholder => "https://example.org/list.rpz");
+	$form->text("CUSTOM_LIST_DESCRIPTION", _('Description'),
+		value => $cgiparams{'CUSTOM_LIST_DESCRIPTION'}, maxlength => 200);
+	$form->text("CUSTOM_LIST_LICENSE", _('License'),
+		value => $cgiparams{'CUSTOM_LIST_LICENSE'}, maxlength => 100);
+
+	$form->row(undef, "<p>" . &Header::escape(_('The URL must point to an RPZ zone file which is downloaded over HTTPS and kept up to date automatically.')) . "</p>");
+
+	$form->submit_to(_('Back'));
+	$form->submit(_('Add Custom List'));
+
+	print $form->render();
+
 	&Header::closebox();
 }
 
@@ -569,213 +644,139 @@ sub show_edit_zone() {
 	die "Unknown list: $zone" unless (defined $list);
 
 	# Read-in settings file.
-	&readsettings("$settings_file", \%settings);
+	&General::readhasharray("$settings_file", \%settings, 1);
 
 	# Grab the configured ACL settings.
 	my @enabled_zones = split(/\|/, $settings{$zone}[2]);
-	my @custom_acl = split(/\|/, $settings{$zone}[3]);
-	my $name = &html_escape($list->{'name'});
-	my $list_zone = &html_escape($list->{'zone'});
-	my $primary = &html_escape($list->{'primary'});
-	my $description = &html_escape($list->{'description'});
-	my $license = &html_escape($list->{'license'});
-	my $url = &html_escape($list->{'url'});
-	my $readonly = $list->{'custom'} ? "" : " readonly='readonly'";
+	my $custom_acl = join("\n", split(/\|/, $settings{$zone}[3]));
+
+	# After an error show what has been submitted
+	if (($cgiparams{'ACTION'} eq _('Update')) && scalar @errormessages) {
+		@enabled_zones = split(/\|/, $cgiparams{'ENABLED_ZONES'});
+		$custom_acl = $cgiparams{'CUSTOM_ACL'};
+	}
 
 	&Header::openbox('100%', 'center', $list->{"name"});
 
-print <<END;
-	<form method='post' action='$ENV{'SCRIPT_NAME'}'>
-		<input type='hidden' name='ZONE' value='$zone'>
+	my %zone_names = (
+		'green'  => _('GREEN'),
+		'blue'   => _('BLUE'),
+		'orange' => _('ORANGE'),
+	);
 
-		<table class="form">
-			<tr class="header"><td colspan="2">$Lang::tr{'dnsbl list information'}</td></tr>
-			<tr><td>$Lang::tr{'name'}</td><td><input type='text' name='LIST_NAME' value='$name' required maxlength='80'$readonly></td></tr>
-			<tr><td>$Lang::tr{'dnsbl list zone'}</td><td><input type='text' name='LIST_ZONE' value='$list_zone' required maxlength='253'$readonly></td></tr>
-			<tr><td>$Lang::tr{'dnsbl list primary'}</td><td><input type='text' name='LIST_PRIMARY' value='$primary' required maxlength='253'$readonly></td></tr>
-			@{[ $list->{'custom'} ? "<tr><td>$Lang::tr{'dnsbl custom list url'}</td><td><input type='url' name='LIST_URL' value='$url' required maxlength='2048'></td></tr>" : "" ]}
-			<tr><td>$Lang::tr{'description'}</td><td><input type='text' name='LIST_DESCRIPTION' value='$description' maxlength='200'$readonly></td></tr>
-			<tr><td>$Lang::tr{'dnsbl custom list license'}</td><td><input type='text' name='LIST_LICENSE' value='$license' maxlength='100'$readonly></td></tr>
-			@{[ $list->{'custom'} ? "" : "<tr><td colspan='2'><small>$Lang::tr{'dnsbl official list readonly'}</small></td></tr>" ]}
-			<tr class="header">
-				<td colspan="2">
-					$Lang::tr{"dnsbl acl"}
-				</td>
-			</tr>
+	my $form = UI::Form->new(hidden => { ZONE => $zone });
 
-			<tr>
-				<td colspan="2">
-					<p>
-						$Lang::tr{'dnsbl acl explanation'}
-					</p>
-				</td>
-			</tr>
+	# The information of a custom list can be edited. For built-in
+	# lists it is shown read-only.
+	my $readonly = $list->{'custom'} ? 0 : 1;
+	my %values = (
+		LIST_NAME        => $list->{'name'},
+		LIST_ZONE        => $list->{'zone'},
+		LIST_PRIMARY     => $list->{'primary'},
+		LIST_URL         => $list->{'url'},
+		LIST_DESCRIPTION => $list->{'description'},
+		LIST_LICENSE     => $list->{'license'},
+	);
 
-			<tr>
-				<td>
-					$Lang::tr{"network zone"}
-				</td>
+	# After an error show what has been submitted for a custom list
+	if ($list->{'custom'} && ($cgiparams{'ACTION'} eq _('Update')) && scalar @errormessages) {
+		foreach my $field (keys %values) {
+			$values{$field} = $cgiparams{$field} if (defined $cgiparams{$field});
+		}
+	}
 
-				<td>
-					<select name="ENABLED_ZONES" size='6' multiple>
-END
+	$form->heading(_('List Information'));
 
-					# Loop through the array of available network zones.
-					foreach my $zone (@network_zones) {
-						my $selected;
+	$form->text("LIST_NAME", _('Name'),
+		value => $values{'LIST_NAME'}, required => 1, maxlength => 80, readonly => $readonly);
+	$form->text("LIST_ZONE", _('Zone'),
+		value => $values{'LIST_ZONE'}, required => 1, maxlength => 253, readonly => $readonly);
+	$form->text("LIST_PRIMARY", _('Primary Server'),
+		value => $values{'LIST_PRIMARY'}, required => 1, maxlength => 253, readonly => $readonly);
 
-						# Skip the red network zone.
-						next if ($zone) eq "red";
+	if ($list->{'custom'}) {
+		$form->text("LIST_URL", _('URL'), type => "url",
+			value => $values{'LIST_URL'}, required => 1, maxlength => 2048);
+	}
 
-						# Convert zone name into upper case format.
-						my $zone_uc = uc($zone);
+	$form->text("LIST_DESCRIPTION", _('Description'),
+		value => $values{'LIST_DESCRIPTION'}, maxlength => 200, readonly => $readonly);
+	$form->text("LIST_LICENSE", _('License'),
+		value => $values{'LIST_LICENSE'}, maxlength => 100, readonly => $readonly);
 
-						# Check if the current processed zone previously has been
-						# selected.
-						if ( grep( /$zone_uc/, @enabled_zones ) ) {
-							$selected = "selected";
-						}
+	unless ($list->{'custom'}) {
+		$form->row(undef, "<p>" . &Header::escape(_('This is a built-in list. Its information cannot be changed.')) . "</p>");
+	}
 
-						print "<option value='$zone_uc' $selected>$Lang::tr{$zone}</option>\n";
-					}
-print <<END;
-					</select>
-				</td>
-			</tr>
+	$form->heading(_('Access Control'));
 
-			<tr>
-				<td>
-					$Lang::tr{"dnsbl custom source"}
-				</td>
+	$form->row(undef, "<p>" . &Header::escape(_('By default, the blocking will apply to the entire network. You may configure only a few network zones, hosts or subnets where this category will be applied.')) . "</p>");
 
-				<td>
-					<textarea name='CUSTOM_ACL' rows='9' placeholder='1.2.3.4\n10.0.0.0/255.255.255.0\n192.168.0.0/24'
-						>@{[ join("\n", @custom_acl) ]}</textarea>
-				</td>
-			</tr>
+	# All network zones except red
+	$form->select("ENABLED_ZONES", _('Network Zone'), size => 6, multiple => 1,
+		selected => \@enabled_zones,
+		options  => [ map { [ uc($_), $zone_names{$_} ] } grep { $_ ne "red" } @network_zones ]);
 
-			<tr class="action">
-				<td colspan='2'>
-					<input type='submit' value='$Lang::tr{'back'}'formnovalidate >
-					<input type='submit' name='ACTION' value='$Lang::tr{'update'}'>
-				</td>
-			</tr>
-		</table>
-	</form>
-END
+	$form->textarea("CUSTOM_ACL", _('Custom Source'), rows => 9,
+		value => $custom_acl,
+		placeholder => "1.2.3.4\n10.0.0.0/255.255.255.0\n192.168.0.0/24");
+
+	$form->submit(_('Back'), name => undef, formnovalidate => 1);
+	$form->submit(_('Update'));
+
+	print $form->render();
 
 	&Header::closebox();
 }
 
-#
-## Custom readsettings function to allow non numerical key instead an id.
-#
-sub readsettings {
-	my ($filename, $hash) = @_;
-	%$hash = ();
-
-	open(FILE, $filename) or die "Unable to read file $filename";
-
-	while (<FILE>) {
-		my ($key, $rest, @temp);
-		chomp;
-		($key, $rest) = split (/,/, $_, 2);
-		@temp = split (/,/, $rest);
-		$hash->{$key} = \@temp;
-	}
-	close FILE;
-	return;
-}
-
-#
-## Custom writesettings function to allow a non numerical key instead an id.
-#
-sub writesettings {
-	my ($filename, $hash) = @_;
-	my ($key, @temp, $i);
-
-	open(FILE, ">$filename") or die "Unable to write to file $filename";
-
-	foreach $key (keys %$hash) {
-		print FILE "$key";
-		foreach $i (0 .. $#{$hash->{$key}}) {
-			print FILE ",$hash->{$key}[$i]";
-		}
-		print FILE "\n";
-	}
-	close FILE;
-	return;
-}
-
-sub write_custom_lists {
+# Writes the custom lists to custom_dnsbl.json.
+sub write_custom_lists($$) {
 	my ($filename, $lists) = @_;
-	my $tmp = "${filename}.tmp.$$";
-	open(my $fh, ">", $tmp) or die "Unable to write $tmp: $!";
-	print $fh JSON::PP->new->utf8->pretty->canonical->encode($lists);
-	close($fh) or die "Unable to close $tmp: $!";
-	chmod(0644, $tmp);
-	rename($tmp, $filename) or die "Unable to replace $filename: $!";
+
+	my $json = JSON::PP->new->utf8->pretty->canonical->encode($lists);
+
+	&General::write_file($filename, { mode => 0644 }, $json)
+		or die "Unable to write $filename: $!";
 }
 
-sub write_json_file {
-	my ($filename, $data) = @_;
-	my $tmp = "${filename}.tmp.$$";
-	open(my $fh, ">", $tmp) or die "Unable to write $tmp: $!";
-	print $fh JSON::PP->new->utf8->pretty->canonical->encode($data);
-	close($fh) or die "Unable to close $tmp: $!";
-	my @stat = stat($filename);
-	chmod($stat[2] & 07777, $tmp) if (@stat);
-	chown($stat[4], $stat[5], $tmp) if (@stat);
-	rename($tmp, $filename) or die "Unable to replace $filename: $!";
-}
-
-sub html_escape {
-	my ($text) = @_;
-	$text = "" unless defined($text);
-	$text =~ s/&/&amp;/g;
-	$text =~ s/</&lt;/g;
-	$text =~ s/>/&gt;/g;
-	$text =~ s/"/&quot;/g;
-	$text =~ s/'/&#39;/g;
-	return $text;
-}
-
-sub get_zone_download_date {
+# Returns when the downloaded zone file last changed. The zone file
+# itself is authoritative: it is only rewritten when a new version of
+# the list is downloaded, so its timestamp does not move on a check
+# which finds nothing new. The update metadata is only a fallback for
+# lists whose zone file is missing.
+sub get_zone_download_date($) {
 	my ($zone) = @_;
-	my $zone_file = "${rpz_directory}/${zone}.zone";
-	my $attempt_file = "${rpz_directory}/.${zone}.last-attempt";
-	my $etag_file = "${rpz_directory}/.${zone}.etag";
 
-	my $mtime = 0;
+	return _('Not downloaded yet')
+		unless (defined $zone && $zone =~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/);
 
-	# 1. First choice: Check .last-attempt metadata file timestamp
-	if (-f $attempt_file) {
-		$mtime = (stat($attempt_file))[9];
-	}
-	# 2. Second choice: Check .etag metadata file timestamp
-	elsif (-f $etag_file) {
-		$mtime = (stat($etag_file))[9];
-	}
-	# 3. Third choice: Check the actual .zone file modification time
-	elsif (-f $zone_file) {
-		$mtime = (stat($zone_file))[9];
-	}
+	foreach my $file ("${rpz_directory}/${zone}.zone",
+			"${rpz_directory}/.${zone}.etag",
+			"${rpz_directory}/.${zone}.last-attempt") {
+		next unless (-f $file);
 
-	# If the timestamp is valid and greater than Unix Epoch 0 (Dec 31 1969 / Jan 1 1970)
-	if ($mtime && $mtime > 86400) {
+		my $mtime = (stat($file))[9];
+
+		# Ignore timestamps at the Unix epoch, which are used as a
+		# placeholder for zones which have never been downloaded.
+		next unless ($mtime && $mtime > 86400);
+
 		my ($sec, $min, $hour, $mday, $mon, $year) = localtime($mtime);
+
 		return sprintf("%04d-%02d-%02d %02d:%02d:%02d",
 			$year + 1900, $mon + 1, $mday, $hour, $min, $sec);
 	}
 
-	return "Not downloaded yet";
+	return _('Not downloaded yet');
 }
 
 sub get_list($) {
 	my $zone = shift;
 
+	return undef unless (defined $zone);
+
 	foreach my $list (@{ $dnsbl }) {
-		return $list if ($list->{"zone"} eq $zone);
+		return $list if (defined $list->{"zone"} && $list->{"zone"} eq $zone);
 	}
 
 	return undef;
@@ -808,7 +809,7 @@ sub compare_arrays (\@\@) {
 	# Loop through the content of the test array and check
 	# if the current processed element is part of the data array.
 	foreach my $element (@test) {
-		if (grep(/$element/, @data)) {
+		if (grep { $_ eq $element } @data) {
 			return "$element";
 		}
 	}
@@ -844,7 +845,7 @@ sub format_domains(\@$) {
 			push(@formated_domains, $formated_domain);
 		} else {
 			# Add the invalid domain to the array of error messages.
-			push(@errormessages, "$domain - $Lang::tr{'invalid domain name'}");
+			push(@errormessages, "@{[ &Header::escape($domain) ]} - @{[ _('Invalid domain name.') ]}");
 		}
 	}
 
@@ -873,7 +874,7 @@ sub format_domain_to_ascii($) {
 		# Get the error message.
 		my $error = &Net::LibIDN2::idn2_strerror($ret);
 
-		push(@errormessages, "$domain - LibIDN2: $error");
+		push(@errormessages, "@{[ &Header::escape($domain) ]} - LibIDN2: @{[ &Header::escape($error) ]}");
 	}
 
 	# Exit if the given domain could not be converted.
@@ -899,7 +900,7 @@ sub format_domain_to_unicode($) {
 		# Get the error message.
 		my $error = &Net::LibIDN2::idn2_strerror($ret);
 
-		push(@errormessages, "$ascii - LibIDN2: $error");
+		push(@errormessages, "@{[ &Header::escape($ascii) ]} - LibIDN2: @{[ &Header::escape($error) ]}");
 	}
 
 	return $unicode;
