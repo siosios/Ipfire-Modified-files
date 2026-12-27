@@ -1,27 +1,29 @@
 #!/bin/bash
 ###############################################################################
-#
+#                                                                             #
 # IPFire.org - An Open Source Firewall                                        #
 # Copyright (C) 2026 - IPFire Team  <info@ipfire.org>                         #
-#
+#                                                                             #
 # This program is free software: you can redistribute it and/or modify        #
 # it under the terms of the GNU General Public License as published by        #
 # the Free Software Foundation, either version 3 of the License, or           #
 # (at your option) any later version.                                         #
-#
+#                                                                             #
 # This program is distributed in the hope that it will be useful,             #
 # but WITHOUT ANY WARRANTY; without even the implied warranty of              #
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the               #
 # GNU General Public License for more details.                                #
-#
+#                                                                             #
 # You should have received a copy of the GNU General Public License           #
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.       #
-#
+#                                                                             #
 ###############################################################################
 
 readonly SYNC_PATH="/var/lib/knot-resolver/zones"
-readonly UPDATE_LOCK="/var/ipfire/dns/rpz-update.lock"
+readonly SETTINGS_FILE="/var/ipfire/dns/dnsbl"
+readonly DNSBL_JSON="/var/ipfire/dns/dnsbl.json"
 readonly CUSTOM_CONFIG="/var/ipfire/dns/custom_dnsbl.json"
+readonly UPDATE_LOCK="/var/ipfire/dns/rpz-update.lock"
 
 # ---------------------------------------------------------------------------
 # FILE LOGGING SWITCH
@@ -43,12 +45,19 @@ if [ -n "${RPZ_UPDATE_FILE_LOG:-}" ]; then
 fi
 
 readonly ZONE_SYNC_ARGS=(
+	# Be quiet
 	"--quiet"
+
+	# Output Path
 	"--path=${SYNC_PATH}"
+
+	# Always use TLS
 	"--secure"
 )
 
 # --- logging helpers -------------------------------------------------------
+# Note: custom feed URLs are never logged. They can contain tokens in the
+# query string, so log lines only name the zone.
 log_msg() {
 	local priority="$1"; shift
 	local message="$*"
@@ -81,6 +90,7 @@ init_file_log() {
 	if [ "${size}" -gt 5242880 ] 2>/dev/null; then
 		mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null || true
 		touch "${LOG_FILE}" 2>/dev/null || true
+		chmod 0644 "${LOG_FILE}" 2>/dev/null || true
 	fi
 }
 
@@ -129,16 +139,20 @@ custom_zone_enabled() {
 	local wanted_zone="$1"
 	local zone enabled rest
 
-	while IFS=',' read -r zone enabled rest; do
+	[ -r "${SETTINGS_FILE}" ] || return 1
+
+	while IFS=',' read -r zone enabled rest || [ -n "${zone}" ]; do
 		[ "${zone}" = "${wanted_zone}" ] || continue
 		[ "${enabled}" = "on" ]
 		return
-	done < /var/ipfire/dns/dnsbl
+	done < "${SETTINGS_FILE}"
 
 	return 1
 }
 
 # Return 0 if the host part of a URL is an IP literal, 1 if it is a name.
+# Feeds on IP literals usually have a self-signed certificate, so TLS
+# verification is skipped for them (see update_custom_rpzs).
 url_is_ip_host() {
 	local url="$1"
 	local host="${url#*://}"
@@ -163,27 +177,47 @@ url_is_ip_host() {
 	return 1
 }
 
+# Download the user supplied RPZ feeds from custom_dnsbl.json. Only entries
+# with "custom": true are considered, which is what dnsbl.cgi writes.
 update_custom_rpzs() {
-	local zone url target tmp etag etag_new http_code curl_err_file curl_error
+	local entries zone url target tmp etag etag_new http_code curl_rc
 	local failed=0
 	local -a curl_args
 
 	[ -s "${CUSTOM_CONFIG}" ] || return 0
 
-	while IFS=$'\t' read -r zone url; do
+	if ! entries="$(jq -r '.[] | select(.custom == true) | [.zone, .url] | @tsv' "${CUSTOM_CONFIG}" 2>/dev/null)"; then
+		log_err "Failed to parse ${CUSTOM_CONFIG}"
+		return 1
+	fi
+
+	[ -n "${entries}" ] || return 0
+
+	if ! mkdir -p "${SYNC_PATH}" 2>/dev/null; then
+		log_err "Failed to create ${SYNC_PATH}"
+		return 1
+	fi
+
+	while IFS=$'\t' read -r zone url || [ -n "${zone}" ]; do
+		[ -n "${zone}" ] || continue
 		[[ "${zone}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$ ]] || continue
 		[[ "${url}" == https://* ]] || continue
 		custom_zone_enabled "${zone}" || continue
 
 		target="${SYNC_PATH}/${zone}.zone"
-		tmp="$(mktemp "${SYNC_PATH}/.${zone}.XXXXXX")"
 		etag="${SYNC_PATH}/.${zone}.etag"
 		etag_new="${etag}.new.$$"
-		curl_err_file="$(mktemp "${SYNC_PATH}/.${zone}.curl.XXXXXX")"
+
+		if ! tmp="$(mktemp "${SYNC_PATH}/.${zone}.XXXXXX" 2>/dev/null)"; then
+			log_err "Failed to create a temporary file in ${SYNC_PATH} for custom RPZ ${zone}"
+			failed=1
+			continue
+		fi
+
 		curl_args=(
 			"--silent" "--show-error" "--fail" "--location"
 			"--proto" "=https" "--proto-redir" "=https"
-			"--connect-timeout" "30" "--retry" "2"
+			"--connect-timeout" "30" "--max-time" "300" "--retry" "2"
 			"--remote-time" "--etag-save" "${etag_new}"
 			"--output" "${tmp}" "--write-out" "%{http_code}"
 		)
@@ -191,69 +225,81 @@ update_custom_rpzs() {
 		# TLS verification ON for domain names, OFF only for IP literals
 		if url_is_ip_host "${url}"; then
 			curl_args+=( "--insecure" )
-			log_info "Custom RPZ ${zone}: IP-literal URL, curl --insecure: ${url}"
+			log_info "Custom RPZ ${zone}: IP-literal URL, curl --insecure"
 		fi
 
 		[ ! -s "${etag}" ] || curl_args+=( "--etag-compare" "${etag}" )
 		[ ! -e "${target}" ] || curl_args+=( "--time-cond" "${target}" )
 
-		if ! http_code="$(/usr/bin/curl "${curl_args[@]}" "${url}" 2>"${curl_err_file}")"; then
-			curl_error="$(tr '\n' ' ' < "${curl_err_file}")"
-			log_err "Failed to download custom RPZ ${url}: ${curl_error}"
-			rm -f "${tmp}" "${etag_new}" "${curl_err_file}"
+		http_code="$(/usr/bin/curl "${curl_args[@]}" -- "${url}" 2>/dev/null)"
+		curl_rc=$?
+
+		if [ "${curl_rc}" -ne 0 ]; then
+			log_err "Failed to download custom RPZ ${zone} (curl exit ${curl_rc})"
+			rm -f "${tmp}" "${etag_new}"
 			failed=1
 			continue
 		fi
-		rm -f "${curl_err_file}"
 
 		if [ "${http_code}" = "304" ]; then
 			rm -f "${tmp}"
-			[ ! -s "${etag_new}" ] || mv -f "${etag_new}" "${etag}"
+			if [ -s "${etag_new}" ]; then
+				mv -f "${etag_new}" "${etag}"
+				chmod 0644 "${etag}" 2>/dev/null || true
+			else
+				rm -f "${etag_new}"
+			fi
+			touch "${SYNC_PATH}/.${zone}.last-attempt" 2>/dev/null || true
 			log_info "Custom RPZ ${zone} not modified (HTTP 304)"
 			continue
 		fi
 
 		if [ "${http_code}" != "200" ]; then
-			log_err "Unexpected HTTP status ${http_code} from ${url}"
+			log_err "Unexpected HTTP status ${http_code} for custom RPZ ${zone}"
 			rm -f "${tmp}" "${etag_new}"
 			failed=1
 			continue
 		fi
 
 		if grep -Eiq '<html([[:space:]]|>)' "${tmp}" || ! grep -Eiq '(^|[[:space:]])SOA([[:space:]]|$)' "${tmp}"; then
-			log_err "Rejected invalid custom RPZ data from ${url}"
+			log_err "Rejected invalid custom RPZ data for ${zone}"
 			rm -f "${tmp}" "${etag_new}"
 			failed=1
 			continue
 		fi
 
 		if [ ! -e "${target}" ] || ! cmp -s "${tmp}" "${target}"; then
-			chown knot-resolver:knot-resolver "${tmp}"
+			chown knot-resolver:knot-resolver "${tmp}" 2>/dev/null || true
 			chmod 0644 "${tmp}"
 			[ "$(stat -c %Y "${tmp}")" -eq 0 ] && touch "${tmp}"
 			mv -f "${tmp}" "${target}"
 			log_info "Updated custom RPZ ${zone}"
 		else
-			if [ "$(stat -c %Y "${tmp}")" -gt 0 ]; then
-				touch -r "${tmp}" "${target}"
-			else
-				touch "${target}"
-			fi
+			# Content is unchanged, so leave the zone file and
+			# its timestamp alone: the timestamp is what the
+			# web UI shows as the date the list last changed,
+			# and it must not move just because we checked.
+			# Only make sure Knot Resolver can read the file.
+			chown knot-resolver:knot-resolver "${target}" 2>/dev/null || true
+			chmod 0644 "${target}" 2>/dev/null || true
 			rm -f "${tmp}"
 		fi
 
 		if [ -s "${etag_new}" ]; then
 			mv -f "${etag_new}" "${etag}"
+			chmod 0644 "${etag}" 2>/dev/null || true
 		else
 			rm -f "${etag_new}" "${etag}"
 		fi
-	done <<< "$(jq -r '.[] | select(.custom == true) | [.zone, .url] | @tsv' "${CUSTOM_CONFIG}")"
+
+		touch "${SYNC_PATH}/.${zone}.last-attempt" 2>/dev/null || true
+	done <<< "${entries}"
 
 	return ${failed}
 }
 
 main() {
-	local name primary zone _zone enabled rest
+	local entries name primary zone _zone enabled rest
 	local failed=0 rc=0
 	local -A primaries=()
 	local -A all_zones=()
@@ -265,28 +311,50 @@ main() {
 		log_info "RPZ update starting (file logging: off)"
 	fi
 
-	while IFS=$'\t' read -r name zone primary; do
-		while IFS=$',' read -r _zone enabled rest; do
-			[ "${zone}" = "${_zone}" ] || continue
-			[ "${enabled}" = "on" ] || break
-			all_zones["${zone}"]="${primary}"
-			primaries["${primary}"]=1
-		done < /var/ipfire/dns/dnsbl
-	done <<< "$(jq -r '.[] | [.name, .zone, .primary] | @tsv' /var/ipfire/dns/dnsbl.json)"
+	if [ ! -r "${SETTINGS_FILE}" ]; then
+		log_err "Settings file ${SETTINGS_FILE} is not readable"
+		failed=1
+		entries=""
+	elif ! entries="$(jq -r '.[] | [.name, .zone, .primary] | @tsv' "${DNSBL_JSON}" 2>/dev/null)"; then
+		log_err "Failed to parse ${DNSBL_JSON}"
+		failed=1
+		entries=""
+	fi
 
+	while IFS=$'\t' read -r name zone primary || [ -n "${zone}" ]; do
+		[ -n "${zone}" ] || continue
+
+		while IFS=$',' read -r _zone enabled rest || [ -n "${_zone}" ]; do
+			# Skip if we are looking at the wrong list
+			[ "${zone}" = "${_zone}" ] || continue
+
+			# We are done if the list is not enabled
+			[ "${enabled}" = "on" ] || break
+
+			# Store the enabled zone with their primary
+			all_zones["${zone}"]="${primary}"
+
+			# Collect a list of all unique primaries
+			primaries["${primary}"]=1
+		done < "${SETTINGS_FILE}"
+	done <<< "${entries}"
+
+	# Walk through all primaries
 	for primary in "${!primaries[@]}"; do
 		local zones=()
 
+		# Collect all zones that match this primary
 		for zone in "${!all_zones[@]}"; do
 			if [ "${all_zones["${zone}"]}" = "${primary}" ]; then
 				zones+=( "${zone}" )
 			fi
 		done
 
+		# Run the sync as unprivileged user
 		if setpriv --reuid="knot-resolver" --regid="knot-resolver" --init-groups \
 			zone-sync "${ZONE_SYNC_ARGS[@]}" --primary="${primary}" "${zones[@]}"; then
 			for zone in "${zones[@]}"; do
-				touch "${SYNC_PATH}/.${zone}.last-attempt"
+				touch "${SYNC_PATH}/.${zone}.last-attempt" 2>/dev/null || true
 			done
 		else
 			rc=$?
@@ -297,8 +365,11 @@ main() {
 
 	update_custom_rpzs
 	rc=$?
-	[ "${rc}" -ne 0 ] && failed="${rc}"
+	if [ "${rc}" -ne 0 ] && [ "${failed}" -eq 0 ]; then
+		failed="${rc}"
+	fi
 
+	# Reload DNS
 	/usr/local/bin/dnsctrl reload
 
 	log_info "RPZ update finished (status: ${failed})"
@@ -309,7 +380,11 @@ main() {
 parse_args "$@"
 
 # Serialize official and custom RPZ updates with a file lock
-exec 9>"${UPDATE_LOCK}"
+if ! touch "${UPDATE_LOCK}" 2>/dev/null; then
+	echo "update-rpzs: cannot create lock file ${UPDATE_LOCK}" >&2
+	exit 1
+fi
+exec 9>>"${UPDATE_LOCK}"
 /usr/bin/flock 9
 
 main || exit $?
